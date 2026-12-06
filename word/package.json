@@ -1,6 +1,6 @@
 {
   "name": "atlas-sidecar-word",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Sidecar for Word: a desktop Word sidebar served by the Hermes plugin over its local HTTPS bridge.",
   "scripts": {

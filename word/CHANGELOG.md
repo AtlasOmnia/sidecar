@@ -8,8 +8,9 @@
   bold/italic on a text-only edit (#2). When the paragraph structure is unchanged, only the changed span inside each
   paragraph is replaced and paragraph marks are left alone; adding or removing paragraphs still replaces the
   selection as one block. Both paths read back paragraph count (and, per paragraph, text and style) and return
-  `replace_postcondition_failed` instead of success when the document does not match. Verified in Word for Mac
-  16.115 through a local Office.js smoke run; the bundled sidebar asset is not rebuilt in this change.
+  `replace_postcondition_failed` instead of success when the document does not match. Version 1.2.1; the
+  bundled sidebar is rebuilt. Checked in Word for Mac 16.115 through the plugin bridge and sidebar with direct
+  tool calls (no model); tables, fields and Windows Word are not tested.
 
 ### Changed
 - Product and display name: Sidecar for Word, part of Sidecar by Atlas Omnia.
