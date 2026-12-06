@@ -206,7 +206,8 @@ describe("bounded Word search and style repair candidate", () => {
     });
   }
   for (const [tool, payload] of [
-    ["insert_text", { text: "new" }], ["replace_selection", { text: "new" }],
+    ["insert_text", { text: "new" }],
+    // replace_selection reads before it writes; its failure phases are covered in replace-selection-boundaries.test.ts.
     ["format_selection", { bold: true }], ["insert_ooxml", { ooxml: "<w:p/>" }], ["insert_comment", { text: "note" }]
   ] as const) {
     it(`${tool} does not label a possible mutation failure none`, async () => {
