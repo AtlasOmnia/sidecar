@@ -1,4 +1,5 @@
 import { OpenAITool } from "./types";
+import { planSegmentEdit, planSelectionEdit, type SegmentEdit } from "./selectionEditPlan";
 import { categorizeError, ToolErrorCategory } from "./toolErrors";
 import { parseAndValidateToolArguments } from "./toolValidationCore";
 
@@ -826,20 +827,14 @@ async function insertText(text: string, location: string, context?: Word.Request
   }
 
   const normalizedLocation = normalizeInsertionLocation(location, "insert_text");
+  const state: OperationState = { phase: "write", mutationState: "unknown" };
 
   return safelyWord(async (context) => {
     const document = context.document;
 
     if (normalizedLocation === "selection") {
-      const selection = document.getSelection();
-      selection.insertText(text, "Replace");
-      await context.sync();
-      return {
-        ok: true,
-        action: "insert_text",
-        location: "selection",
-        insertedLength: text.length
-      };
+      const result = await replaceSelectionVerified(context, text, undefined, "insert_text", state);
+      return result.ok ? { ...result, location: "selection" } : result;
     }
 
     const body = document.body;
@@ -851,7 +846,7 @@ async function insertText(text: string, location: string, context?: Word.Request
       location: normalizedLocation,
       insertedLength: text.length
     };
-  }, context, { phase: "write", mutationState: "unknown" });
+  }, context, state);
 }
 
 function normalizeInsertionLocation(rawLocation: string | undefined, toolName: string): "start" | "end" | "selection" {
@@ -872,25 +867,201 @@ async function replaceSelection(text: string, highlightColor?: string, context?:
   }
 
   const normalizedHighlight = normalizeAndValidateHighlightColor(highlightColor, "replace_selection");
+  const state: OperationState = { phase: "read", mutationState: "none" };
 
-  return safelyWord(async (context) => {
-    const selection = context.document.getSelection();
-    selection.load("text");
-    const inserted = selection.insertText(text, "Replace");
-    if (normalizedHighlight) {
-      inserted.font.highlightColor = normalizedHighlight;
+  return safelyWord(
+    (context) => replaceSelectionVerified(context, text, normalizedHighlight, "replace_selection", state),
+    context,
+    state
+  );
+}
+
+type SelectionEditResult = { ok: boolean } & Record<string, unknown>;
+type PortionPosition = "inner" | "suffix" | "prefix" | "whole";
+
+/**
+ * Replaces the current selection without letting Word's whole-range replace damage the
+ * document (AtlasOmnia/sidecar#1, #2). When the paragraph structure is unchanged, only the
+ * changed span of each paragraph's content is replaced and paragraph marks are never touched;
+ * otherwise one structural replace runs without re-inserting a selected trailing mark. Either
+ * way the result is read back before success is reported.
+ */
+async function replaceSelectionVerified(
+  context: Word.RequestContext,
+  text: string,
+  highlightColor: string | undefined,
+  action: "replace_selection" | "insert_text",
+  state: OperationState
+): Promise<SelectionEditResult> {
+  const selection = context.document.getSelection();
+  selection.load("text");
+  const selected = selection.paragraphs;
+  selected.load("items");
+  const bodyParagraphs = context.document.body.paragraphs;
+  bodyParagraphs.load("items");
+  await context.sync();
+
+  const previousText = selection.text;
+  const paragraphCountBefore = bodyParagraphs.items.length;
+  const plan = planSelectionEdit(previousText, text);
+  const base = {
+    action,
+    previousLength: previousText.length,
+    insertedLength: text.length,
+    trailingMarkPreserved: plan.trailingMarkSelected,
+    highlighted: Boolean(highlightColor),
+    highlightColor: highlightColor || null
+  };
+
+  // Resolve the per-paragraph targets with reads only; any surprise falls back before writing.
+  type Target = { paragraph: Word.Paragraph; portion: Word.Range; oldText: string; newText: string;
+    before: { text: string; style: string }; position: PortionPosition; edit: SegmentEdit;
+    hits?: Word.RangeCollection; hit?: Word.Range };
+  let targets: Target[] | null = null;
+  if (plan.sameStructure && selected.items.length > 0) {
+    const portions = selected.items.map((paragraph) => {
+      paragraph.load(["text", "style"]);
+      const portion = paragraph.getRange("Content").intersectWithOrNullObject(selection);
+      portion.load("text");
+      return portion;
+    });
+    await context.sync();
+    let touched = selected.items.map((paragraph, index) => ({ paragraph, portion: portions[index] }))
+      .filter(({ portion }) => !portion.isNullObject);
+    const last = touched[touched.length - 1];
+    if (plan.trailingMarkSelected && touched.length === plan.oldSegments.length + 1 && last?.portion.text === "") {
+      touched = touched.slice(0, -1);
+    }
+    if (touched.length === plan.oldSegments.length
+      && touched.every(({ portion }, index) => portion.text === plan.oldSegments[index])) {
+      const count = touched.length;
+      targets = touched.map(({ paragraph, portion }, index) => ({
+        paragraph, portion,
+        oldText: plan.oldSegments[index],
+        newText: plan.newSegments[index],
+        before: { text: paragraph.text, style: paragraph.style },
+        position: count === 1 ? "inner" : index === 0 ? "suffix" : index === count - 1 ? "prefix" : "whole",
+        edit: planSegmentEdit(plan.oldSegments[index], plan.newSegments[index])
+      }));
+      if (targets.some((target) => target.edit.kind === "whole" && target.oldText === "")) targets = null;
+    }
+  }
+
+  if (targets) {
+    state.phase = "search";
+    for (const target of targets) {
+      if (target.edit.kind !== "window") continue;
+      try {
+        const hits = target.portion.search(literalQuery(target.edit.oldWindow), literalOptions(true));
+        hits.load("items/text");
+        target.hits = hits;
+      } catch {
+        target.edit = { kind: "whole" };
+      }
+    }
+    await context.sync();
+    for (const target of targets) {
+      if (target.edit.kind !== "window" || !target.hits) continue;
+      const hits = target.hits.items;
+      if (hits.length === 1 && hits[0].text === target.edit.oldWindow) target.hit = hits[0];
+      else target.edit = { kind: "whole" };
+    }
+
+    state.phase = "write";
+    state.mutationState = "unknown";
+    let spans = 0;
+    let wholeParagraphs = 0;
+    for (const target of targets) {
+      if (target.edit.kind === "unchanged") continue;
+      const range = target.edit.kind === "window" ? target.hit! : target.portion;
+      const replacement = target.edit.kind === "window" ? target.edit.newWindow : target.newText;
+      if (target.edit.kind === "window") spans += 1; else wholeParagraphs += 1;
+      if (replacement === "") range.delete();
+      else {
+        const inserted = range.insertText(replacement, "Replace");
+        if (highlightColor) inserted.font.highlightColor = highlightColor;
+      }
     }
     await context.sync();
 
+    state.phase = "readback";
+    for (const target of targets) target.paragraph.load(["text", "style"]);
+    const after = context.document.body.paragraphs;
+    after.load("items");
+    await context.sync();
+
+    const mismatches: Array<Record<string, unknown>> = [];
+    if (after.items.length !== paragraphCountBefore) {
+      mismatches.push({ check: "paragraph_count", expected: paragraphCountBefore, observed: after.items.length });
+    }
+    targets.forEach((target, index) => {
+      if (target.paragraph.style !== target.before.style) {
+        mismatches.push({ check: "paragraph_style", paragraph: index, expected: target.before.style, observed: target.paragraph.style });
+      }
+      if (!paragraphTextMatches(target.before.text, target.oldText, target.newText, target.position, target.paragraph.text)) {
+        mismatches.push({ check: "paragraph_text", paragraph: index });
+      }
+    });
+    if (mismatches.length > 0) return postconditionFailure(base, "per_paragraph", mismatches);
     return {
-      ok: true,
-      action: "replace_selection",
-      previousLength: selection.text.length,
-      insertedLength: text.length,
-      highlighted: Boolean(normalizedHighlight),
-      highlightColor: normalizedHighlight || null
+      ok: true, ...base,
+      mode: "per_paragraph",
+      paragraphsEdited: targets.filter((target) => target.edit.kind !== "unchanged").length,
+      spansReplaced: spans,
+      wholeParagraphReplacements: wholeParagraphs,
+      verified: ["paragraph_count", "paragraph_styles", "paragraph_text"]
     };
-  }, context, { phase: "write", mutationState: "unknown" });
+  }
+
+  // Structural edit (paragraphs added or removed) or a selection the per-paragraph path cannot map.
+  state.phase = "write";
+  state.mutationState = "unknown";
+  if (plan.structuralText === "") selection.delete();
+  else {
+    const inserted = selection.insertText(plan.structuralText, "Replace");
+    if (highlightColor) inserted.font.highlightColor = highlightColor;
+  }
+  await context.sync();
+  state.phase = "readback";
+  const after = context.document.body.paragraphs;
+  after.load("items");
+  await context.sync();
+  const expectedCount = paragraphCountBefore + plan.paragraphDelta;
+  if (after.items.length !== expectedCount) {
+    return postconditionFailure(base, "structural",
+      [{ check: "paragraph_count", expected: expectedCount, observed: after.items.length }]);
+  }
+  return {
+    ok: true, ...base,
+    mode: "structural",
+    paragraphDelta: plan.paragraphDelta,
+    verified: ["paragraph_count"],
+    note: "Paragraphs were added or removed, so the selection was replaced as one block; paragraph styles and character formatting in it were not checked."
+  };
+}
+
+function paragraphTextMatches(before: string, oldText: string, newText: string, position: PortionPosition, observed: string): boolean {
+  if (position === "whole") return observed === newText;
+  if (position === "suffix") return before.endsWith(oldText) && observed === before.slice(0, before.length - oldText.length) + newText;
+  if (position === "prefix") return before.startsWith(oldText) && observed === newText + before.slice(oldText.length);
+  const at = before.indexOf(oldText);
+  if (at !== -1 && before.indexOf(oldText, at + 1) === -1) {
+    return observed === before.slice(0, at) + newText + before.slice(at + oldText.length);
+  }
+  return observed.length === before.length - oldText.length + newText.length && observed.includes(newText);
+}
+
+function postconditionFailure(base: Record<string, unknown>, mode: string, mismatches: Array<Record<string, unknown>>): SelectionEditResult {
+  return {
+    ok: false, ...base,
+    error: "replace_postcondition_failed",
+    category: "office_host",
+    phase: "readback",
+    mutationState: "applied",
+    mode,
+    mismatches,
+    recovery: "The edit was applied but the document did not read back as expected. Tell the user; Word's Undo can revert it."
+  };
 }
 
 async function findReplace(

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+- `replace_selection` (and `insert_text` at the selection) no longer adds an empty paragraph when the selection
+  and the replacement both end in a paragraph mark (#1), and no longer reassigns paragraph styles or spreads
+  bold/italic on a text-only edit (#2). When the paragraph structure is unchanged, only the changed span inside each
+  paragraph is replaced and paragraph marks are left alone; adding or removing paragraphs still replaces the
+  selection as one block. Both paths read back paragraph count (and, per paragraph, text and style) and return
+  `replace_postcondition_failed` instead of success when the document does not match. Verified in Word for Mac
+  16.115 through a local Office.js smoke run; the bundled sidebar asset is not rebuilt in this change.
+
 ### Changed
 - Product and display name: Sidecar for Word, part of Sidecar by Atlas Omnia.
 - Plugin id and settings namespace: `atlas-sidecar-word`; tools use `sidecar_word_*`, and commands use

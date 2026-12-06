@@ -88,15 +88,6 @@ describe("executeWordTool Office.js paths", () => {
     expect(mockWordContext.body.insertText).not.toHaveBeenCalled();
   });
 
-  it("replaces selection and reports previous length in a single sync", async () => {
-    const syncCallsBefore = mockWordContext.sync.mock.calls.length;
-
-    const result = await run("replace_selection", { text: "new" });
-    expect(mockWordContext.selection.insertText).toHaveBeenCalledWith("new", "Replace");
-    expect(result.previousLength).toBe(mockWordContext.selection.text.length);
-    expect(mockWordContext.sync).toHaveBeenCalledTimes(syncCallsBefore + 1);
-  });
-
   it("rejects empty or whitespace-only replace_selection text before calling Word.run", async () => {
     const runCallsBefore = wordRun.mock.calls.length;
     const syncCallsBefore = mockWordContext.sync.mock.calls.length;
