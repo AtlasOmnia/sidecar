@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Sidecar for Word (1.2.0)
+# Sidecar for Word (1.2.1)
 
 ## Judge quickstart — Word only (Mac)
 
